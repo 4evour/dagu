@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,8 +15,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
+	"time"
 
+	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
 	"github.com/dagucloud/dagu/v2/internal/executor/registry"
 	"github.com/dagucloud/dagu/v2/internal/sshconn"
 
@@ -347,11 +351,19 @@ func (e *sftpExecutor) downloadFile(ctx context.Context, sftpClient *sftp.Client
 		return fmt.Errorf("failed to create local directory %s: %w", localDir, err)
 	}
 
-	// Create local file
-	localFile, err := os.Create(localPath) //nolint:gosec // localPath is the step's configured destination or an entry joined under it
+	// Download into a temporary file next to the destination so a re-run can
+	// replace a read-only local copy.
+	localFile, err := os.CreateTemp(localDir, "."+filepath.Base(localPath)+".tmp.*") //nolint:gosec // localPath is the step's configured destination or an entry joined under it
 	if err != nil {
 		return fmt.Errorf("failed to create local file: %w", err)
 	}
+	tempPath := localFile.Name()
+	removeTemp := true
+	defer func() {
+		if removeTemp {
+			_ = fileutil.Remove(tempPath)
+		}
+	}()
 
 	// Copy contents
 	bytes, copyErr := io.Copy(localFile, remoteFile)
@@ -363,13 +375,75 @@ func (e *sftpExecutor) downloadFile(ctx context.Context, sftpClient *sftp.Client
 		return fmt.Errorf("failed to close local file: %w", closeErr)
 	}
 
-	// Set permissions
-	if err := os.Chmod(localPath, info.Mode()); err != nil {
-		logger.Warn(ctx, "Failed to set local file permissions", tag.Error(err))
+	// Set permissions before the file becomes visible so a chmod failure
+	// leaves the previous destination untouched.
+	if err := os.Chmod(tempPath, info.Mode()); err != nil {
+		return fmt.Errorf("failed to set local file permissions: %w", err)
 	}
+
+	if err := replaceLocalFile(ctx, tempPath, localPath); err != nil {
+		return fmt.Errorf("failed to replace local file: %w", err)
+	}
+	removeTemp = false
 
 	_, _ = fmt.Fprintf(e.stdout, "Downloaded %s (%d bytes) to %s\n", remotePath, bytes, localPath)
 	return nil
+}
+
+// replaceLocalFile replaces target with a completed file in the same
+// directory. On Windows, a read-only target is made writable only for each
+// rename attempt and read-only again before retrying a sharing violation,
+// because MoveFileEx cannot replace a read-only file.
+func replaceLocalFile(ctx context.Context, source, target string) error {
+	if goruntime.GOOS != "windows" {
+		return fileutil.ReplaceFile(source, target)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fileutil.ReplaceFile(source, target)
+		}
+		return err
+	}
+	if info.Mode().Perm()&0o200 != 0 {
+		return fileutil.ReplaceFile(source, target)
+	}
+
+	// Match fileutil's Windows rename retry backoff. ReplaceFile retries
+	// internally without restoring the read-only attribute between attempts,
+	// so each attempt here clears and restores it around one rename.
+	const (
+		attempts     = 40
+		initialDelay = 5 * time.Millisecond
+		maxDelay     = 100 * time.Millisecond
+	)
+	mode := info.Mode().Perm()
+	wait := initialDelay
+	for attempt := 0; ; attempt++ {
+		if chmodErr := os.Chmod(target, mode|0o200); chmodErr == nil {
+			err = os.Rename(source, target)
+			if err == nil {
+				return nil
+			}
+			if restoreErr := os.Chmod(target, mode); restoreErr != nil {
+				logger.Warn(ctx, "Failed to restore local file permissions", tag.Error(restoreErr))
+				return err
+			}
+		} else {
+			err = chmodErr
+		}
+		if !fileutil.IsTransientFileError(err) || attempt+1 == attempts {
+			return err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+		wait = min(wait*2, maxDelay)
+	}
 }
 
 // downloadDir downloads a directory recursively.
